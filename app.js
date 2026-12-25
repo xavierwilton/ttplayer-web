@@ -24,6 +24,14 @@
     { id: 'random', label: '随机播放', icon: '#i-shuffle' }
   ];
   const DURATION_TIMEOUT_MS = 20000;
+
+  /* 文件夹导入：File System Access + IndexedDB 记住授权 */
+  const FSA_SUPPORTED = typeof window.showDirectoryPicker === 'function';
+  const HANDLE_DB_NAME = 'qianqian-tingting.handles';
+  const HANDLE_STORE_NAME = 'folders';
+  const HANDLE_KEY = 'music-folder';
+  const FOLDER_MAX_DEPTH = 4;
+  const FOLDER_MAX_FILES = 5000;
   const REDUCED_MOTION = typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -51,6 +59,8 @@
     searchInput: $('searchInput'),
     clearSearchBtn: $('clearSearchBtn'),
     addFilesBtn: $('addFilesBtn'),
+    folderBtn: $('folderBtn'),
+    folderBtnText: $('folderBtnText'),
     clearPlaylistBtn: $('clearPlaylistBtn'),
     fileInput: $('fileInput'),
     playlistBody: $('playlistBody'),
@@ -1226,6 +1236,202 @@
     }
   }
 
+  /* ---------------------- 文件夹导入（File System Access） ---------------------- */
+  /* 只有在 HTTPS 或 localhost 这类安全上下文里，Chrome/Edge 才提供目录选择器。
+     句柄（FileSystemDirectoryHandle）可结构化克隆进 IndexedDB，于是下次打开
+     网页还能认出「上次那个文件夹」，只需再点一次授权即可重建列表。 */
+  let handleDbPromise = null;
+  let pendingFolderHandle = null;
+
+  function openHandleDB() {
+    if (handleDbPromise) return handleDbPromise;
+    handleDbPromise = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) {
+        reject(new Error('indexedDB 不可用'));
+        return;
+      }
+      let request;
+      try {
+        request = indexedDB.open(HANDLE_DB_NAME, 1);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(HANDLE_STORE_NAME)) {
+          db.createObjectStore(HANDLE_STORE_NAME);
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('打开 IndexedDB 失败'));
+    });
+    return handleDbPromise;
+  }
+
+  async function saveFolderHandle(handle) {
+    try {
+      const db = await openHandleDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(HANDLE_STORE_NAME, 'readwrite');
+        tx.objectStore(HANDLE_STORE_NAME).put(handle, HANDLE_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    } catch (error) {
+      /* 隐私模式或浏览器拒绝持久化句柄：本次播放不受影响，只是下次要重新选 */
+    }
+  }
+
+  async function loadFolderHandle() {
+    try {
+      const db = await openHandleDB();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(HANDLE_STORE_NAME, 'readonly');
+        const request = tx.objectStore(HANDLE_STORE_NAME).get(HANDLE_KEY);
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => reject(request.error);
+      });
+    } catch (error) {
+      return null;
+    }
+  }
+
+  async function ensureFolderPermission(handle, interactive) {
+    const options = { mode: 'read' };
+    try {
+      if (typeof handle.queryPermission === 'function') {
+        const current = await handle.queryPermission(options);
+        if (current === 'granted') return true;
+        if (!interactive) return false;
+      }
+      if (interactive && typeof handle.requestPermission === 'function') {
+        return (await handle.requestPermission(options)) === 'granted';
+      }
+    } catch (error) {
+      return false;
+    }
+    /* 老实现没有权限查询接口时，授权随选择动作一并给出 */
+    return interactive;
+  }
+
+  async function collectFolderFiles(rootHandle) {
+    const files = [];
+    let truncated = false;
+
+    async function walk(dirHandle, depth) {
+      if (truncated) return;
+      let entries;
+      try {
+        entries = dirHandle.values();
+      } catch (error) {
+        return;
+      }
+      for await (const entry of entries) {
+        if (files.length >= FOLDER_MAX_FILES) {
+          truncated = true;
+          return;
+        }
+        if (entry.name.startsWith('.')) continue;
+        if (entry.kind === 'file') {
+          const ext = getExtension(entry.name);
+          if (!AUDIO_EXTENSIONS.has(ext) && ext !== 'lrc') continue;
+          try {
+            files.push(await entry.getFile());
+          } catch (error) {
+            /* 单个文件读不出来就跳过，不连累整个文件夹 */
+          }
+        } else if (entry.kind === 'directory' && depth < FOLDER_MAX_DEPTH) {
+          await walk(entry, depth + 1);
+        }
+      }
+    }
+
+    await walk(rootHandle, 0);
+    return { files, truncated };
+  }
+
+  function updateFolderButton(folderName, needsPermission) {
+    if (!els.folderBtn) return;
+    if (!FSA_SUPPORTED) {
+      els.folderBtn.hidden = true;
+      return;
+    }
+    els.folderBtn.hidden = false;
+    if (!folderName) {
+      els.folderBtnText.textContent = '选文件夹';
+      els.folderBtn.classList.remove('is-remembered');
+      els.folderBtn.title = '授权整个音乐文件夹，自动扫描其中的音频与歌词';
+      return;
+    }
+    const short = ellipsize(folderName, 11);
+    els.folderBtnText.textContent = needsPermission ? `继续「${short}」` : `已载入「${short}」`;
+    els.folderBtn.classList.add('is-remembered');
+    els.folderBtn.title = needsPermission
+      ? '点击确认权限，重新扫描这个文件夹里的音乐'
+      : '当前音乐来自这个文件夹，点击可换一个文件夹';
+  }
+
+  async function importFolder(handle) {
+    if (!handle) return false;
+    if (!(await ensureFolderPermission(handle, true))) {
+      toast('没有获得该文件夹的读取权限', 'info', 3200);
+      return false;
+    }
+
+    toast('正在扫描文件夹…', 'info', 2000);
+    const { files, truncated } = await collectFolderFiles(handle);
+    if (!files.length) {
+      toast('这个文件夹里没有找到 MP3 / FLAC / WAV / OGG 音频', 'error', 3600);
+      return false;
+    }
+
+    files.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+    await addFiles(files);
+
+    if (truncated) {
+      toast(`文件太多，本次只导入了前 ${FOLDER_MAX_FILES} 个文件`, 'info', 3600);
+    }
+
+    pendingFolderHandle = handle;
+    await saveFolderHandle(handle);
+    updateFolderButton(handle.name, false);
+    return true;
+  }
+
+  async function onFolderButtonClick() {
+    if (!FSA_SUPPORTED) return;
+
+    if (pendingFolderHandle && !state.tracks.length) {
+      if (await importFolder(pendingFolderHandle)) return;
+    }
+
+    let handle;
+    try {
+      handle = await window.showDirectoryPicker({ id: 'qianqian-tingting-music', mode: 'read' });
+    } catch (error) {
+      if (error && error.name === 'AbortError') return;
+      toast(`无法打开文件夹选择器：${error && error.message ? error.message : '未知错误'}`, 'error', 3600);
+      return;
+    }
+    await importFolder(handle);
+  }
+
+  async function restoreFolderOnStartup() {
+    if (!FSA_SUPPORTED) return;
+    const handle = await loadFolderHandle();
+    if (!handle) return;
+    pendingFolderHandle = handle;
+
+    if (await ensureFolderPermission(handle, false)) {
+      /* 上次的授权仍然有效，直接静默重建列表 */
+      await importFolder(handle);
+      return;
+    }
+    updateFolderButton(handle.name, true);
+  }
+
   /* ------------------------------ 播放控制 ------------------------------ */
   function rememberShuffle(trackId) {
     if (!trackId) return;
@@ -1509,6 +1715,7 @@
     state.tracks.forEach((track) => URL.revokeObjectURL(track.url));
     state.tracks = [];
     syncEmptyState();
+    updateFolderButton(pendingFolderHandle ? pendingFolderHandle.name : null, Boolean(pendingFolderHandle));
     toast(`播放列表已清空（${count} 首）`, 'info', 2000);
   }
 
@@ -1865,6 +2072,7 @@
     // 添加音乐 / 清空 / 搜索
     const openMusicPicker = () => els.fileInput.click();
     els.addFilesBtn.addEventListener('click', openMusicPicker);
+    els.folderBtn.addEventListener('click', onFolderButtonClick);
     els.emptyAddBtn.addEventListener('click', openMusicPicker);
     els.fileInput.addEventListener('change', () => {
       const files = Array.from(els.fileInput.files || []);
@@ -2093,6 +2301,8 @@
     renderPlaylist();
     updateProgressUI();
     initSpectrum();
+    updateFolderButton(null);
+    restoreFolderOnStartup();
   }
 
   init();

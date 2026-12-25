@@ -932,6 +932,18 @@ h2 {
   color: #fff;
 }
 
+/* 文件夹按钮已绑定某个目录时的提示态 */
+.btn-ghost.is-remembered {
+  border-color: rgba(93, 214, 190, 0.4);
+  color: #9ff0e0;
+}
+
+.btn-ghost.is-remembered:hover:not(:disabled) {
+  border-color: rgba(93, 214, 190, 0.62);
+  background: rgba(28, 86, 82, 0.5);
+  color: #c6fff4;
+}
+
 .btn-sm {
   height: 28px;
   padding: 0 10px;
