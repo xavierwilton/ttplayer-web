@@ -1,5 +1,8 @@
 # 千千静听 · 经典复刻（网页版）
 
+> **在线试用**：[xavierwilton.github.io/ttplayer-web](https://xavierwilton.github.io/ttplayer-web/)
+> —— 打开即用，不下载也能先听；音频不出本机。
+
 一个**纯前端、零依赖、零构建**的本地音乐播放器，界面致敬千千静听经典布局。
 下载后双击 `index.html` 就能用，不联网、不上传、不安装。
 
